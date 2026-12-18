@@ -8,6 +8,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import { LanguageProvider } from "./contexts/LanguageContext";
 import { ShieldCheck, Sparkles, Video } from "lucide-react";
+import { apiUrl } from "@/lib/api";
 
 // Keep the first page small. Heavy pages such as ChatRoom and Admin are loaded
 // only when the visitor actually navigates to them.
@@ -209,7 +210,7 @@ function App() {
   useEffect(() => {
     if (!ready) return;
     const id = setInterval(
-      () => fetch("/ping", { cache: "no-store" }).catch(() => {}),
+      () => fetch(apiUrl("/ping"), { cache: "no-store" }).catch(() => {}),
       10 * 60 * 1000
     );
     return () => clearInterval(id);

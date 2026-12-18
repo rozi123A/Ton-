@@ -689,7 +689,14 @@ function getAdminToken(req: Request): string | undefined {
     .map(part => part.trim())
     .find(part => part.startsWith('connectlive_admin='));
   const token = cookie?.slice('connectlive_admin='.length).trim();
-  return token || undefined;
+  if (token) return token;
+
+  // The admin UI may be served from another origin (static hosting + Render),
+  // where the session cookie is not sent. Accept the same signed token through
+  // the header the tRPC admin procedures already support.
+  const headerToken = req.headers['x-admin-session'];
+  const headerValue = Array.isArray(headerToken) ? headerToken[0] : headerToken;
+  return typeof headerValue === 'string' && headerValue.trim() ? headerValue.trim() : undefined;
 }
 
 function registerAdminMonitorRoutes(app: express.Express) {
@@ -719,7 +726,10 @@ function registerAdminMonitorRoutes(app: express.Express) {
 
   // Admin SSE: receive offer/ICE forwarded from peer
   app.get("/api/admin/watch-stream", (req: Request, res: Response) => {
-    const token = getAdminToken(req);
+    // EventSource cannot send custom headers, so this route also accepts the
+    // signed admin token as a query parameter (it expires after 15 minutes).
+    const token = getAdminToken(req) ??
+      (typeof req.query.adminToken === "string" ? req.query.adminToken : undefined);
     const targetPeerId = req.query.targetPeerId as string;
     const watcherId = req.query.watcherId as string;
     if (!validateAdminToken(token) || !targetPeerId || !watcherId) {
@@ -772,6 +782,57 @@ function registerAdminMonitorRoutes(app: express.Express) {
       sseEvent(peer.res, { type: "admin-watch-ice-to-peer", data });
     }
     res.json({ ok: true });
+  });
+}
+
+type UserReport = {
+  id: string;
+  createdAt: string;
+  reportedPeerId: string;
+  reportedUserId: number | null;
+  reportedName: string | null;
+  reporterName: string | null;
+  reason: string;
+};
+
+// Reports are kept in memory (newest first, capped) so the moderation flow
+// works without a schema change. They reset when the server restarts.
+const userReports: UserReport[] = [];
+const MAX_REPORTS = 500;
+
+function registerReportRoutes(app: express.Express) {
+  app.post("/api/report", express.json({ limit: "8kb" }), (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (!reason || reason.length > 200) {
+      res.status(400).json({ ok: false, error: "invalid reason" });
+      return;
+    }
+
+    const report: UserReport = {
+      id: `r_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: new Date().toISOString(),
+      reportedPeerId: typeof body.reportedPeerId === "string" ? body.reportedPeerId.slice(0, 128) : "",
+      reportedUserId: typeof body.reportedUserId === "number" ? body.reportedUserId : null,
+      reportedName: typeof body.reportedName === "string" ? body.reportedName.slice(0, 80) : null,
+      reporterName: typeof body.reporterName === "string" ? body.reporterName.slice(0, 80) : null,
+      reason,
+    };
+
+    userReports.unshift(report);
+    if (userReports.length > MAX_REPORTS) userReports.length = MAX_REPORTS;
+    console.log(`[report] ${report.reason} — reported: ${report.reportedName ?? report.reportedPeerId} (user ${report.reportedUserId ?? "?"})`);
+
+    res.json({ ok: true, id: report.id });
+  });
+
+  app.get("/api/admin/reports", (req: Request, res: Response) => {
+    const token = getAdminToken(req);
+    if (!validateAdminToken(token)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    res.json({ reports: userReports });
   });
 }
 
@@ -945,6 +1006,7 @@ async function startServer() {
   registerRecordingRoutes(app);
   registerAdminMonitorRoutes(app);
   registerNotifyRoutes(app);
+  registerReportRoutes(app);
 
   app.use("/api/trpc", createExpressMiddleware({ router: appRouter, createContext }));
 

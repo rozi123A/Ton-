@@ -13,6 +13,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useTranslation } from "@/contexts/LanguageContext";
+import { copyText } from "@/lib/clipboard";
 
 type PaymentAmount = "$0.99" | "$2.49" | "$6.99";
 
@@ -99,8 +100,12 @@ export default function Store() {
     { price: '$6.99', label: isRTL ? 'سنة' : '1 Year', popular: false },
   ];
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
+  const copyToClipboard = async (text: string) => {
+    const ok = await copyText(text);
+    if (!ok) {
+      toast.error('تعذّر النسخ على هذا المتصفح');
+      return;
+    }
     setCopied(true);
     toast.success(t('store.payment_modal.copy_success'));
     setTimeout(() => setCopied(false), 2000);

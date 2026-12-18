@@ -29,11 +29,17 @@ async function connectWithRetry(url: string): Promise<ReturnType<typeof postgres
       connectionAttempts = attempt;
       const client = postgres(url, {
         ssl: { rejectUnauthorized: false },
-        max: 5,
-        // Never keep the landing page or admin screen blocked while the DB wakes up.
-        connect_timeout: 5,
-        idle_timeout: 30,
+        // A slightly larger pool keeps the admin tabs (stats + users + calls)
+        // from queueing behind each other after a cold start.
+        max: 10,
+        // Allow a sleeping database more time to wake up on the first query.
+        connect_timeout: 30,
+        idle_timeout: 20,
         max_lifetime: 60 * 30,
+        // Required when DATABASE_URL points at a transaction pooler
+        // (Neon/Supabase/PgBouncer), which cannot keep prepared statements.
+        prepare: false,
+        keep_alive: 60,
         onnotice: () => {},
       });
       // Force a real query to verify connection (not just pool creation)

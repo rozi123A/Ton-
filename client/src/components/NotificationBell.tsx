@@ -4,6 +4,7 @@ import { useLocation } from 'wouter';
 import { useAuth } from '@/_core/hooks/useAuth';
 import { useTranslation } from '@/contexts/LanguageContext';
 import { playFriendSound, playMessageSound } from '@/lib/notificationSound';
+import { apiUrl } from '@/lib/api';
 import { trpc } from '@/lib/trpc';
 import { COOKIE_NAME, GUEST_SESSION_ACTIVE_KEY, GUEST_TOKEN_KEY } from '@shared/const';
 
@@ -426,7 +427,7 @@ export default function NotificationBell() {
       streamAbortRef.current = controller;
 
       try {
-        const response = await fetch('/api/notify/stream', {
+        const response = await fetch(apiUrl('/api/notify/stream'), {
           credentials: 'include',
           headers: getStreamHeaders(),
           signal: controller.signal,

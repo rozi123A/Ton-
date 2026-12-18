@@ -1,6 +1,7 @@
 import { Heart, X, MessageCircle, Video, UserPlus, Check, Clock, Bell, Eye, CheckCheck } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { toast } from 'sonner';
+import { apiUrl } from '@/lib/api';
 import { trpc } from '@/lib/trpc';
 import VerifiedBadge from '@/components/VerifiedBadge';
 
@@ -86,7 +87,7 @@ export default function FriendsPanel({
 
     // Send via signal SSE so partner sees it live in ChatRoom
     try {
-      await fetch('/api/signal/send', {
+      await fetch(apiUrl('/api/signal/send'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
