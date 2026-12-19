@@ -120,6 +120,23 @@ const trpcClient = trpc.createClient({
         return headers;
       },
       fetch(input, init) {
+        // Admin screens run against a free Render instance that can take ~50s
+        // to wake from sleep, so admin calls get a 90s budget instead of the
+        // browser default. Everything else keeps the normal behaviour.
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : (input as Request).url;
+        const isAdminRequest = url.includes("/api/trpc/admin.");
+        if (isAdminRequest && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+          return globalThis.fetch(input, {
+            ...(init ?? {}),
+            credentials: "include",
+            signal: AbortSignal.timeout(90_000),
+          });
+        }
         return globalThis.fetch(input, {
           ...(init ?? {}),
           credentials: "include",

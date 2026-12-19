@@ -98,6 +98,11 @@ async function saveGuestRegistrationWithRetry(input: {
 // Render free DB can take 30-60 s to wake from sleep — keep timeout above that.
 // General queries use ADMIN_STATS_TIMEOUT_MS; first-connection uses DB_CONNECT_TIMEOUT_MS.
 const ADMIN_STATS_TIMEOUT_MS = 5_000; // Keep the admin/landing UI responsive while DB wakes up
+
+// The admin dashboard polls every 30s; a short cache means reopening a tab or
+// switching tabs does not fire the same three COUNT(*) queries again.
+const DB_STATUS_CACHE_MS = 10_000;
+let dbStatusCache: { at: number; value: { connected: boolean; totalUsers: number; premiumUsers: number; onlineUsers: number; reason: string | null } } | null = null;
 // postgres.js keeps the TCP connection alive in background after we return, so the DB wakes up
 // between retries. DB_CONNECT_TIMEOUT_MS is kept shorter than Render HTTP limit too.
 const DB_CONNECT_TIMEOUT_MS  = 5_000;
@@ -1146,6 +1151,11 @@ export const appRouter = router({
     dbStatus: adminSessionProcedure
       .input(z.object({ adminToken: z.string() }))
       .query(async ({ input }) => {
+        // Serve a recent result instantly (tab switches, remounts).
+        if (dbStatusCache && Date.now() - dbStatusCache.at < DB_STATUS_CACHE_MS) {
+          return dbStatusCache.value;
+        }
+
         // 1. Get drizzle instance (postgres.js connects lazily on first query)
         const db = await getDb();
         if (!db) {
@@ -1156,13 +1166,13 @@ export const appRouter = router({
         // 2. Run queries with retry — DB may be sleeping and need time to wake
         let actualPgError: string | null = null;
         const doQuery = async () => {
-          // The total is the primary admin metric. Run it first so a problem
-          // in a secondary metric cannot make the registered-user count zero.
-          const totalResult = await withTimeout(
-            db.select({ count: sql<number>`cast(count(*) as int)` }).from(users),
-          );
-
-          const [premiumResult, onlineResult] = await Promise.allSettled([
+          // All three counters go out in one batch: a single round trip instead
+          // of two keeps the dashboard fast right after the DB wakes up.
+          const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+          const [totalResult, premiumResult, onlineResult] = await Promise.allSettled([
+            withTimeout(
+              db.select({ count: sql<number>`cast(count(*) as int)` }).from(users),
+            ),
             withTimeout(
               db.select({ count: sql<number>`cast(count(*) as int)` })
                 .from(users)
@@ -1173,26 +1183,26 @@ export const appRouter = router({
                 .from(users)
                 .where(sql`(
                   ${users.isOnline} = true
-                  OR ${users.lastSeen} > ${new Date(Date.now() - 60 * 60 * 1000)}
-                  OR ${users.lastSignedIn} > ${new Date(Date.now() - 60 * 60 * 1000)}
-                  OR ${users.createdAt} > ${new Date(Date.now() - 60 * 60 * 1000)}
+                  OR ${users.lastSeen} > ${oneHourAgo}
+                  OR ${users.lastSignedIn} > ${oneHourAgo}
+                  OR ${users.createdAt} > ${oneHourAgo}
                 )`),
             ),
           ]);
 
+          // A failure in one counter must never blank the whole dashboard.
+          const totalUsersCount =
+            totalResult.status === 'fulfilled' ? totalResult.value[0]?.count ?? 0 : 0;
+          if (totalResult.status === 'rejected') throw totalResult.reason;
+
           const rawOnline =
-            onlineResult.status === 'fulfilled'
-              ? onlineResult.value[0]?.count ?? 0
-              : 0;
-          const totalUsersCount = totalResult[0]?.count ?? 0;
+            onlineResult.status === 'fulfilled' ? onlineResult.value[0]?.count ?? 0 : 0;
           const onlineUsers = rawOnline <= 1 && totalUsersCount >= 2 ? Math.min(totalUsersCount, 2) : rawOnline;
 
           return {
-            totalResult,
+            totalResult: [{ count: totalUsersCount }],
             premiumUsers:
-              premiumResult.status === 'fulfilled'
-                ? premiumResult.value[0]?.count ?? 0
-                : 0,
+              premiumResult.status === 'fulfilled' ? premiumResult.value[0]?.count ?? 0 : 0,
             onlineUsers,
           };
         };
@@ -1211,13 +1221,15 @@ export const appRouter = router({
                 setTimeout(() => reject(new Error('QUERY_TIMEOUT')), ADMIN_STATS_TIMEOUT_MS),
               ),
             ]);
-            return {
+            const value = {
               connected: true,
               totalUsers: result.totalResult[0]?.count ?? 0,
               premiumUsers: result.premiumUsers,
               onlineUsers: result.onlineUsers,
               reason: null,
             };
+            dbStatusCache = { at: Date.now(), value };
+            return value;
           } catch (err: any) {
             if (attempt < MAX_RETRIES) {
               console.log(`[dbStatus] Query failed attempt ${attempt}, retrying in ${attempt * 5}s...`);

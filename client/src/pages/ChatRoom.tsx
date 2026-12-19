@@ -21,6 +21,7 @@ import VerifiedBadge from '@/components/VerifiedBadge';
 import PremiumMessageBubble from "@/components/PremiumMessageBubble";
 import AIStudio from "@/components/AIStudio";
 import { playMessageSound, playFriendSound, playRingSound } from '@/lib/notificationSound';
+import { apiUrl } from '@/lib/api';
 import { toast } from 'sonner';
 
 // ── ICE config with TURN servers for 4G/5G mobile networks ───────────────────
@@ -367,7 +368,7 @@ export default function ChatRoom() {
   // ── signaling ──────────────────────────────────────────────────────────────
   const signal = useCallback(async (type: string, data?: unknown, text?: string) => {
     try {
-      await fetch('/api/signal/send', {
+      await fetch(apiUrl('/api/signal/send'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ peerId: myId, type, data, text }),
@@ -498,7 +499,7 @@ export default function ChatRoom() {
             name1: myName || '؟', name2: (window as any).peerNameForRec || '؟',
             isFinal: String(final),
           });
-          const response = await fetch(`/api/record/chunk?${params}`, {
+          const response = await fetch(apiUrl(`/api/record/chunk?${params}`), {
             method: 'POST',
             headers: { 'Content-Type': 'video/webm' },
             body: blob,
@@ -692,14 +693,14 @@ export default function ChatRoom() {
           );
           watchPc.onicecandidate = (e) => {
             if (!e.candidate) return;
-            fetch('/api/signal/send', {
+            fetch(apiUrl('/api/signal/send'), {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ peerId: myId, type: 'admin-watch-ice', data: { candidate: e.candidate, watcherId } }),
             }).catch(() => {});
           };
           const offer = await watchPc.createOffer();
           await watchPc.setLocalDescription(offer);
-          await fetch('/api/signal/send', {
+          await fetch(apiUrl('/api/signal/send'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ peerId: myId, type: 'admin-watch-offer', data: { offer, watcherId } }),
           });
@@ -845,6 +846,24 @@ export default function ChatRoom() {
   useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages]);
   useEffect(() => { if (showChat) setUnread(0); }, [showChat]);
 
+  // The speaker button only toggled its own icon before. Apply it to the media
+  // element so muting the call actually silences the remote peer.
+  useEffect(() => {
+    if (remoteVideoRef.current) remoteVideoRef.current.muted = !isSpeakerOn;
+  }, [isSpeakerOn, status, peerVideoOff]);
+
+  // The promo clip is ~8 MB. Mount it only after the idle screen settles and
+  // never on a data-saver / 2G connection.
+  const [allowPromo, setAllowPromo] = useState(false);
+  useEffect(() => {
+    if (status !== 'idle' || allowPromo) return;
+    const connection = (navigator as unknown as { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (connection?.saveData) return;
+    if (connection?.effectiveType && /(^|-)2g$/.test(connection.effectiveType)) return;
+    const timer = window.setTimeout(() => setAllowPromo(true), 1500);
+    return () => window.clearTimeout(timer);
+  }, [status, allowPromo]);
+
   // ── controls ───────────────────────────────────────────────────────────────
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const toggleCamera = async () => {
@@ -929,13 +948,8 @@ export default function ChatRoom() {
         setIsVideoOn(true);
       } catch { /* الكاميرا غير متاحة */ }
 
-      const isAdminFail = (user as any)?.role === 'admin';
-      if (!isAdminFail) {
-        sessionStorage.setItem('chat_auto_start', 'true');
-        setLocation('/store?from=chat');
-      } else {
-        toast.error("الجهاز لا يدعم تبديل الكاميرا أثناء المكالمة");
-      }
+      // A hardware/driver failure must never send the user to the store page.
+      toast.error('تعذّر تبديل الكاميرا على هذا الجهاز');
     }
   };
   const toggleMic   = () => { localStreamRef.current?.getAudioTracks().forEach(t => { t.enabled = !isMicOn; }); setIsMicOn(v => !v); };
@@ -1382,7 +1396,7 @@ export default function ChatRoom() {
           <div className="relative h-[68vw] min-h-[270px] max-h-[330px] md:h-auto md:min-h-[220px] md:max-h-none bg-gray-800 rounded-2xl overflow-hidden shadow-2xl border border-white/10">
             <video ref={remoteVideoRef} autoPlay playsInline
               className={`w-full h-full object-cover ${(status !== 'matched' || peerVideoOff) ? 'hidden' : ''}`}
-              style={{ transform: 'scaleX(-1)', maxHeight: 340 }}
+              style={{ maxHeight: 340 }}
             />
             {(status !== 'matched' || peerVideoOff) && (
               <div className="absolute inset-0 flex flex-col items-center justify-center">
@@ -1410,18 +1424,21 @@ export default function ChatRoom() {
                 ) : status === 'idle' ? (
                   /* ── Idle: promotional looping video ── */
                   <>
-                    {/* Looping background promo video */}
-                    <video
-                      autoPlay
-                      muted
-                      loop
-                      playsInline
-                      className="absolute inset-0 w-full h-full object-cover"
-                      style={{ opacity: 0.55 }}
-                      onError={(e) => { (e.target as HTMLVideoElement).style.display = 'none'; }}
-                    >
-                      <source src="/promo.mp4" type="video/mp4" />
-                    </video>
+                    {/* Looping background promo video (lazy — ~8 MB) */}
+                    {allowPromo && (
+                      <video
+                        autoPlay
+                        muted
+                        loop
+                        playsInline
+                        preload="metadata"
+                        className="absolute inset-0 w-full h-full object-cover"
+                        style={{ opacity: 0.55 }}
+                        onError={(e) => { (e.target as HTMLVideoElement).style.display = 'none'; }}
+                      >
+                        <source src="/promo.mp4" type="video/mp4" />
+                      </video>
+                    )}
 
                     {/* Gradient overlay */}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-black/30 pointer-events-none" />

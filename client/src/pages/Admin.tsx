@@ -3,6 +3,7 @@ import { trpc } from '@/lib/trpc';
 import { useLocation } from 'wouter';
 import { Users, Globe, Crown, RefreshCw, ArrowRight, Lock, Shield, Eye, EyeOff, Video, Radio, X, MonitorPlay, Trash2, Play, Download, Wallet, Check, Ban, Clock, Star, Search, Bell, Wifi, BadgeCheck } from 'lucide-react';
 import { toast } from 'sonner';
+import { apiUrl } from '@/lib/api';
 
 type ActiveCall = {
   peerId1: string;
@@ -24,13 +25,16 @@ type RecMeta = {
 };
 
 function adminHeaders(token: string): HeadersInit {
-  void token;
-  return {};
+  // The admin session is a short-lived signed token. Send it as a header so
+  // the panel works even when the UI and the API are on different origins
+  // (static hosting + Render), where the session cookie is not sent.
+  return token ? { 'x-admin-session': token } : {};
 }
 
 async function downloadRecording(token: string, sessionId: string): Promise<void> {
-  const response = await fetch(`/api/admin/recording/${encodeURIComponent(sessionId)}`, {
+  const response = await fetch(apiUrl(`/api/admin/recording/${encodeURIComponent(sessionId)}`), {
     headers: adminHeaders(token),
+    credentials: 'include',
   });
   if (!response.ok) {
     throw new Error('تعذر تنزيل التسجيل');
@@ -55,6 +59,99 @@ function CallWatcher({
   token: string;
   onClose: () => void;
 }) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [phase, setPhase] = useState<'connecting' | 'live' | 'failed'>('connecting');
+  const [message, setMessage] = useState('جاري تشغيل الخادم وطلب البث...');
+
+  useEffect(() => {
+    const watcherId = `w_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const pc = new RTCPeerConnection({
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ],
+    });
+    let source: EventSource | null = null;
+    let closed = false;
+
+    const postSignal = async (type: string, data: unknown) => {
+      try {
+        await fetch(apiUrl('/api/admin/watch-signal'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(adminHeaders(token) as Record<string, string>) },
+          credentials: 'include',
+          body: JSON.stringify({ watcherId, type, data }),
+        });
+      } catch {
+        /* best effort — the peer may have ended the call */
+      }
+    };
+
+    pc.ontrack = (event) => {
+      if (videoRef.current && event.streams[0]) {
+        videoRef.current.srcObject = event.streams[0];
+        setPhase('live');
+        setMessage('البث مباشر');
+      }
+    };
+    pc.onicecandidate = (event) => {
+      if (event.candidate) void postSignal('ice', event.candidate);
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' && !closed) {
+        setPhase('failed');
+        setMessage('انقطع البث — قد يكون المستخدم قد أنهى المكالمة.');
+      }
+    };
+
+    const start = () => {
+      try {
+        // EventSource cannot send headers, so the signed admin token also
+        // travels as a query parameter for this one route.
+        const url = new URL(apiUrl('/api/admin/watch-stream'), window.location.origin);
+        url.searchParams.set('targetPeerId', call.peerId1);
+        url.searchParams.set('watcherId', watcherId);
+        url.searchParams.set('adminToken', token);
+        source = new EventSource(url.toString(), { withCredentials: true });
+
+        source.onmessage = async (event) => {
+          if (!event.data || event.data.startsWith(':')) return;
+          try {
+            const payload = JSON.parse(event.data) as { type?: string; data?: unknown };
+            if (payload.type === 'watch-offer' && payload.data) {
+              await pc.setRemoteDescription(new RTCSessionDescription(payload.data as RTCSessionDescriptionInit));
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+              await postSignal('answer', answer);
+            } else if (payload.type === 'watch-ice' && payload.data) {
+              await pc.addIceCandidate(new RTCIceCandidate(payload.data as RTCIceCandidateInit)).catch(() => {});
+            }
+          } catch (error) {
+            console.error('[admin-watch] event failed', error);
+          }
+        };
+
+        source.onerror = () => {
+          if (closed) return;
+          setPhase('failed');
+          setMessage('تعذّر الاتصال بالبث. تحقّق من جلسة الإدارة أو أعد المحاولة.');
+        };
+      } catch (error) {
+        setPhase('failed');
+        setMessage(error instanceof Error ? error.message : 'تعذّر بدء المراقبة');
+      }
+    };
+
+    start();
+
+    return () => {
+      closed = true;
+      source?.close();
+      pc.close();
+      if (videoRef.current) videoRef.current.srcObject = null;
+    };
+  }, [call.peerId1, token]);
+
   return (
     <div style={{ backgroundColor: '#111827', border: '1px solid #374151', borderRadius: '16px', padding: '16px', marginBottom: '16px' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
@@ -66,8 +163,23 @@ function CallWatcher({
           <X style={{ width: '18px' }} />
         </button>
       </div>
-      <p style={{ color: '#6b7280', fontSize: '12px', marginBottom: 0 }}>
-        بدأت المراقبة الآمنة للجلسة. {token ? '' : 'انتهت صلاحية جلسة الإدارة.'}
+
+      <div style={{ position: 'relative', marginTop: '12px', borderRadius: '12px', overflow: 'hidden', background: '#030712', aspectRatio: '16 / 9' }}>
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          style={{ width: '100%', height: '100%', objectFit: 'cover', display: phase === 'live' ? 'block' : 'none' }}
+        />
+        {phase !== 'live' && (
+          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', textAlign: 'center', color: '#9ca3af', fontSize: '13px' }}>
+            {message}
+          </div>
+        )}
+      </div>
+      <p style={{ color: '#6b7280', fontSize: '12px', marginBottom: 0, marginTop: '10px' }}>
+        {phase === 'live' ? 'بث مباشر لصوت وصورة الطرف الأول.' : message}
       </p>
     </div>
   );
@@ -212,7 +324,12 @@ function PasswordGate({ onVerified }: { onVerified: (adminToken: string) => void
    Payments Tab — New Feature
 ══════════════════════════════════════════════════════════ */
 function PaymentsTab() {
-  const { data: payments, refetch, isLoading } = trpc.gifts.getPendingPayments.useQuery(undefined, { refetchInterval: 60000 });
+  const { data: payments, refetch, isLoading } = trpc.gifts.getPendingPayments.useQuery(undefined, {
+    refetchInterval: 60000,
+    // The free Render instance may be waking up; keep trying calmly.
+    retry: 30,
+    retryDelay: 3_000,
+  });
   const handleMutation = trpc.gifts.handlePaymentRequest.useMutation({
     onSuccess: () => {
       toast.success("تم تحديث حالة الطلب بنجاح");
@@ -413,8 +530,9 @@ function StatsTab({ adminToken, onSelectUser }: { adminToken: string; onSelectUs
     { adminToken },
     { 
       enabled: !!adminToken, 
-      retry: 5, 
-      retryDelay: 2_000, 
+      // Render free tier sleeps; ~90s of calm retries covers a cold start.
+      retry: 30, 
+      retryDelay: 3_000, 
       staleTime: 15_000, 
       refetchInterval: 30_000,
       refetchOnMount: 'always',
@@ -425,14 +543,14 @@ function StatsTab({ adminToken, onSelectUser }: { adminToken: string; onSelectUs
   const statsEnabled = !!adminToken;
   const { data: stats, isLoading: statsLoading, refetch: refetchStats } = trpc.admin.countryStats.useQuery(
     { adminToken },
-    { enabled: statsEnabled, retry: 2, staleTime: 15_000, refetchInterval: 30_000 },
+    { enabled: statsEnabled, retry: 30, retryDelay: 3_000, staleTime: 15_000, refetchInterval: 30_000 },
   );
   const { data: recent, isLoading: recentLoading, refetch: refetchRecent } = trpc.admin.newRegistrations.useQuery(
     { adminToken, limit: 100 },
     {
       enabled: statsEnabled,
-      retry: 5,
-      retryDelay: 2_000,
+      retry: 30,
+      retryDelay: 3_000,
       staleTime: 15_000,
       refetchInterval: 15_000,
       refetchOnMount: 'always',
@@ -462,9 +580,12 @@ function StatsTab({ adminToken, onSelectUser }: { adminToken: string; onSelectUs
       {(dbError || (dbStatus && !dbStatus.connected)) && (
         <div style={{ backgroundColor: '#1f0a0a', border: '1px solid #7f1d1d', borderRadius: '12px', padding: '12px 14px' }}>
           <p style={{ color: '#ef4444', fontWeight: 700, fontSize: '13px', margin: '0 0 5px' }}>⚠️ قاعدة البيانات غير متصلة</p>
-          <p style={{ color: '#fca5a5', fontSize: '12px', margin: '0 0 9px' }}>{dbStatus?.reason || 'تعذر الاتصال بقاعدة البيانات'}</p>
+          <p style={{ color: '#fca5a5', fontSize: '12px', margin: '0 0 6px' }}>{dbStatus?.reason || 'تعذر الاتصال بقاعدة البيانات'}</p>
+          <p style={{ color: '#fecaca', fontSize: '11px', margin: '0 0 9px' }}>
+            جاري تشغيل الخادم... قد يستغرق حتى 50 ثانية. تتم إعادة المحاولة تلقائياً كل 3 ثوانٍ.
+          </p>
           <button onClick={refetchAll} disabled={isFetching} style={{ background: 'linear-gradient(110deg, #2563eb, #7c3aed)', color: 'white', border: '1px solid rgba(147,197,253,0.3)', borderRadius: '999px', padding: '8px 14px', cursor: 'pointer', fontWeight: 700, opacity: isFetching ? 0.6 : 1, transition: 'all 0.2s' }}>
-            {isFetching ? 'جارِ المحاولة...' : 'إعادة المحاولة'}
+            {isFetching ? 'جاري تشغيل الخادم...' : 'إعادة المحاولة الآن'}
           </button>
         </div>
       )}
@@ -595,25 +716,50 @@ function StatsTab({ adminToken, onSelectUser }: { adminToken: string; onSelectUs
 function CallsTab({ token }: { token: string }) {
   const [calls, setCalls] = useState<ActiveCall[]>([]);
   const [watching, setWatching] = useState<ActiveCall | null>(null);
+  // True while the free Render instance is still waking up (cold start).
+  const [waking, setWaking] = useState(false);
 
   useEffect(() => {
+    let stopped = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
     const fetchCalls = async () => {
       try {
-        const r = await fetch('/api/admin/active-calls', {
+        const r = await fetch(apiUrl('/api/admin/active-calls'), {
           headers: adminHeaders(token),
+          credentials: 'include',
         });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const d = await r.json();
+        if (stopped) return;
         setCalls(d.calls || []);
-      } catch {}
+        setWaking(false);
+      } catch {
+        if (stopped) return;
+        // Keep the screen calm: retry quietly every 3 seconds instead of
+        // showing a hard "retry" error while the server boots.
+        setWaking(true);
+        retryTimer = setTimeout(fetchCalls, 3000);
+      }
     };
+
     fetchCalls();
     const id = setInterval(fetchCalls, 5000);
-    return () => clearInterval(id);
+    return () => {
+      stopped = true;
+      clearInterval(id);
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, [token]);
 
   return (
     <div>
       {watching && <CallWatcher call={watching} token={token} onClose={() => setWatching(null)} />}
+      {waking && calls.length === 0 && (
+        <p style={{ color: '#93c5fd', fontSize: '12px', margin: '0 0 10px' }}>
+          جاري تشغيل الخادم... قد يستغرق حتى 50 ثانية، وسيتم التحديث تلقائياً.
+        </p>
+      )}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '12px' }}>
         {calls.map((c, i) => (
           <div key={i} style={{ backgroundColor: '#1f2937', borderRadius: '16px', padding: '16px', textAlign: 'center', border: '1px solid #374151' }}>

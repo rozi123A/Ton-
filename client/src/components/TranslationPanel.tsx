@@ -1,6 +1,7 @@
 import { Globe, X, Copy, Check, Languages } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { toast } from 'sonner';
+import { copyText } from '@/lib/clipboard';
 
 interface TranslationPanelProps {
   text: string;
@@ -80,8 +81,12 @@ export default function TranslationPanel({
     }
   };
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(translatedText);
+  const handleCopy = async () => {
+    const ok = await copyText(translatedText);
+    if (!ok) {
+      toast.error('تعذّر النسخ على هذا المتصفح');
+      return;
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
     toast.success('تم نسخ النص');
